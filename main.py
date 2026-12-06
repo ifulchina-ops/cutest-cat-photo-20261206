@@ -1,13 +1,16 @@
-"""Cutest Cat Photo Contest entry.
+"""Cutest Cat Photo Contest entry, round 2.
 
-Reads kitten.png (an orange tabby kitten caught mid-yawn, paw raised, in
-warm window light), applies a gentle warm colour grade and a soft
-vignette, and writes the result to /output/entry.png.
+Reads hammock.png (a cream kitten belly-up in a chunky knitted hammock
+nest, four paws curled, hind pink toe beans facing the camera, sleepy
+half-closed eyes), downscales it 2x with a box filter, applies a gentle
+warm colour grade and a soft vignette, and writes the result to
+/output/entry.png.
 
 Standard library only: the PNG is decoded and re-encoded by hand with
 struct/zlib so the program runs in the grader sandbox without Pillow.
-The encode is deterministic (filter 0 on every row, fixed zlib level),
-so two runs produce identical bytes.
+The encode is deterministic (per-row filter chosen by signed-byte cost
+with ties broken to the lowest filter number, fixed zlib level), so two
+runs produce identical bytes.
 """
 
 import os
@@ -100,6 +103,24 @@ def decode_png(data):
     return width, height, rows
 
 
+def downscale_half(width, height, rows):
+    """2x2 box downscale; odd trailing row/column dropped."""
+    ow, oh = width // 2, height // 2
+    out = []
+    for y in range(oh):
+        r0 = rows[y * 2]
+        r1 = rows[y * 2 + 1]
+        row = bytearray(ow * 3)
+        for x in range(ow):
+            i0 = x * 6
+            j = x * 3
+            for c in range(3):
+                s = r0[i0 + c] + r0[i0 + 3 + c] + r1[i0 + c] + r1[i0 + 3 + c]
+                row[j + c] = (s + 2) >> 2
+        out.append(bytes(row))
+    return ow, oh, out
+
+
 def _filter_row(ftype, row, prev, bpp=3):
     out = bytearray(len(row))
     if ftype == 0:
@@ -158,7 +179,14 @@ def encode_png(width, height, rows):
 
 
 def grade(width, height, rows):
-    """Warm grade + soft vignette, in place per row."""
+    """Warm grade + soft vignette, tuned for cream fur.
+
+    The cream coat and pale knit sit close to white, so the warm lift
+    is gentler than a saturated subject would take; the saturation
+    lift does the work instead, keeping the pink toe beans rosy. The
+    vignette is cubic so the centre (belly and beans) stays bright
+    while the hammock edges settle.
+    """
     cx = (width - 1) / 2.0
     cy = (height - 1) / 2.0
     maxd2 = cx * cx + cy * cy
@@ -169,23 +197,27 @@ def grade(width, height, rows):
         for x in range(width):
             i = x * 3
             r, g, b = row[i], row[i + 1], row[i + 2]
-            # Warm grade: lift reds a touch, cool the blues down. The
-            # source already sits in warm window light, so keep the lift
-            # modest to avoid blowing out the orange fur.
-            r = min(255, int(r * 1.06 + 3))
+            r = min(255, int(r * 1.04 + 2))
             g = min(255, int(g * 1.01 + 1))
-            b = max(0, int(b * 0.94))
-            # Gentle saturation lift around the pixel mean.
+            b = max(0, int(b * 0.95))
+            # Soft highlight rolloff: compress values above 225 toward
+            # 255 so the cream fur keeps texture instead of clipping
+            # to flat white under the warm lift.
+            if r > 225:
+                r = 225 + (r - 225) * 3 // 4
+            if g > 225:
+                g = 225 + (g - 225) * 3 // 4
+            if b > 225:
+                b = 225 + (b - 225) * 3 // 4
+            # Saturation lift around the pixel mean.
             m = (r + g + b) / 3.0
-            r = max(0, min(255, int(m + (r - m) * 1.08)))
-            g = max(0, min(255, int(m + (g - m) * 1.08)))
-            b = max(0, min(255, int(m + (b - m) * 1.08)))
-            # Soft vignette: darken toward the corners, keep the kitten
-            # bright. Cubic falloff keeps the centre untouched and only
-            # settles the edges, so the yawn stays the focal point.
+            r = max(0, min(255, int(m + (r - m) * 1.10)))
+            g = max(0, min(255, int(m + (g - m) * 1.10)))
+            b = max(0, min(255, int(m + (b - m) * 1.10)))
+            # Soft vignette, cubic falloff.
             dx = x - cx
             t = (dx * dx + dy * dy) / maxd2
-            f = 1.0 - 0.22 * t * t * t
+            f = 1.0 - 0.20 * t * t * t
             row[i] = int(r * f)
             row[i + 1] = int(g * f)
             row[i + 2] = int(b * f)
@@ -196,17 +228,25 @@ def grade(width, height, rows):
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     src = None
-    for cand in (os.path.join(here, "kitten.png"), "kitten.png"):
+    for cand in (os.path.join(here, "hammock.png"), "hammock.png"):
         if os.path.exists(cand):
             src = cand
             break
     if src is None:
-        raise FileNotFoundError("kitten.png not found")
+        raise FileNotFoundError("hammock.png not found")
     with open(src, "rb") as fh:
         data = fh.read()
     width, height, rows = decode_png(data)
+    if width > 1024 or height > 1024:
+        width, height, rows = downscale_half(width, height, rows)
     rows = grade(width, height, rows)
     png = encode_png(width, height, rows)
+    if len(png) > 1024 * 1024:
+        # Size safety net: drop the low bit of every channel (visually
+        # lossless at this scale) and re-encode; the flatter value set
+        # compresses noticeably smaller.
+        rows = [bytes(v & 0xFE for v in row) for row in rows]
+        png = encode_png(width, height, rows)
     assert len(png) <= 1024 * 1024, "entry exceeds 1 MiB"
     assert width <= 1024 and height <= 1024, "entry exceeds 1024x1024"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
